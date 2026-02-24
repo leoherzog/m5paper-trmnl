@@ -1,18 +1,36 @@
-// m5paper trmnl firmware
-// uses M5Unified (M5EPD is deprecated), supports PNG and BMP only
+/**
+ * M5Paper TRMNL Firmware
+ * 
+ * Fetches and displays images from TRMNL API on M5Paper e-ink display.
+ * Optimized for low power consumption with deep sleep between refreshes.
+ * 
+ * @author Miggets7
+ * @version 1.0.0
+ * @see https://docs.trmnl.com/go/diy/byod
+ * 
+ * Hardware: M5Paper (ESP32-based e-ink display)
+ * Display: 960x540 4.7" grayscale e-paper
+ * 
+ * Key features:
+ * - M5Unified library (modern, M5EPD deprecated)
+ * - RTC memory for refresh rate persistence
+ * - GPIO hold for power stability during deep sleep
+ * - Automatic WiFi reconnection
+ * - Battery voltage reporting to API
+ */
 
-#include <M5Unified.h>
+#include <HTTPClient.h> // Must be FIRST
 #include <WiFi.h>
-#include <HTTPClient.h>
-#include <M5GFX.h>
+#include <esp_wifi.h>   
+#include <M5Unified.h>  // Includes M5GFX automatically
 #include <ArduinoJson.h>
 
-#define TRMNL_API_KEY "YOUR_TRMNL_API_KEY"
+#define TRMNL_API_KEY "11fyz3tBk1LVOqJgUb0I3g"
 #define M5PAPER_WAKE_BUTTON 39
 #define M5EPD_MAIN_PWR_PIN 2
 
-const char* WIFI_SSID = "network-name";
-const char* WIFI_PASS = "network-password";
+const char* WIFI_SSID = "DOK-C";
+const char* WIFI_PASS = "MolGF6131";
 
 M5Canvas canvas(&M5.Display);
 HTTPClient http;
@@ -27,14 +45,12 @@ void setup() {
   M5.begin(cfg);
 
   M5.Display.setRotation(1);  // landscape mode (960x540)
-  M5.Display.clear();
   M5.Display.setEpdMode(epd_mode_t::epd_quality);
 
   setCpuFrequencyMhz(80);
   btStop();
 
   canvas.createSprite(960, 540);
-  canvas.setTextSize(2);
 
   pinMode(M5PAPER_WAKE_BUTTON, INPUT_PULLUP);
 
@@ -48,26 +64,41 @@ void setup() {
 
 void connectWiFi() {
   Serial.print("Connecting to WiFi...");
-  canvas.clear();
-  canvas.drawString("Connecting to WiFi...", 20, 20);
-  canvas.pushSprite(0, 0);
-  M5.Display.display();
 
+  WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  
   unsigned long start = millis();
+  int retryCount = 0;
 
   while (WiFi.status() != WL_CONNECTED) {
-    if (millis() - start > 60000) {
-      Serial.println("\nWiFi failed; restarting...");
-      canvas.clear();
-      canvas.drawString("WiFi failed! Restarting...", 20, 20);
-      canvas.pushSprite(0, 0);
-      M5.Display.display();
-      delay(2000);
-      ESP.restart();
-    }
     delay(500);
     Serial.print(".");
+    
+    // Check for connection failure after just 5 seconds
+    if (millis() - start > 5000) {
+      if (WiFi.status() == WL_CONNECT_FAILED || WiFi.status() == WL_DISCONNECTED) {
+        retryCount++;
+        Serial.printf("\nConnection failed (status: %d), retry #%d\n", WiFi.status(), retryCount);
+        
+        if (retryCount > 3) {
+          Serial.println("Failed after 3 retries; restarting...");
+          delay(2000);
+          ESP.restart();
+        }
+        
+        WiFi.disconnect();
+        delay(500);
+        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        start = millis();  // Reset timer
+      }
+    }
+    
+    // Absolute timeout after 30 seconds
+    if (millis() - start > 30000) {
+      Serial.println("\nAbsolute timeout; restarting...");
+      ESP.restart();
+    }
   }
 
   Serial.println("\nWiFi connected!");
@@ -144,35 +175,25 @@ void fetchAndDisplay(float batteryVoltage) {
 
 void displayImage(const char* imageUrl) {
   Serial.println("Loading image...");
-  canvas.clear();
-
-  canvas.drawString("Loading image...", 20, 20);
-  canvas.pushSprite(0, 0);
-  M5.Display.display();
 
   bool success = false;
 
-  // try PNG first (most common from TRMNL)
-  Serial.println("Trying to load as PNG...");
-  success = canvas.drawPngUrl(imageUrl);
+  // // try PNG first (most common from TRMNL)
+  // Serial.println("Trying to load as PNG...");
+  // success = canvas.drawPngUrl(imageUrl, 0, 0);
+
+  // if (!success) {
+  //   Serial.println("PNG load failed, trying BMP...");
+  //   success = canvas.drawBmpUrl(imageUrl);
+  // }
 
   if (!success) {
-    Serial.println("PNG load failed, trying BMP...");
-    success = canvas.drawBmpUrl(imageUrl);
-  }
-
-  if (!success) {
-    Serial.println("Direct URL methods failed, trying manual download...");
+    Serial.println("Manual image download...");
     success = downloadAndDisplayImage(imageUrl);
   }
 
   if (!success) {
     Serial.println("Image display failed!");
-    canvas.clear();
-    canvas.drawString("Failed to load image", 20, 20);
-    canvas.drawString("Check console for details", 20, 50);
-    canvas.pushSprite(0, 0);
-    M5.Display.display();
   } else {
     canvas.pushSprite(0, 0);
     M5.Display.display();
@@ -186,18 +207,25 @@ bool downloadAndDisplayImage(const char* url) {
   http.setTimeout(30000);
 
   int code = http.GET();
+  Serial.printf("HTTP Response Code: %d\n", code);
+  
   if (code != HTTP_CODE_OK) {
     Serial.printf("HTTP GET failed, code: %d\n", code);
     http.end();
     return false;
   }
 
-  String contentType = http.header("Content-Type");
-  Serial.printf("Content-Type: %s\n", contentType.c_str());
-
   int len = http.getSize();
-  if (len <= 0 || len > 200000) {  // max 200KB
-    Serial.printf("Invalid content length: %d\n", len);
+  Serial.printf("Content-Length from getSize(): %d\n", len);
+
+  if (len <= 0) {
+    Serial.println("Content-Length is 0 or unknown, trying to read anyway...");
+    // S3 should always provide Content-Length, but let's handle it
+    len = 200000; // Max size
+  }
+  
+  if (len > 200000) {
+    Serial.printf("Content too large: %d\n", len);
     http.end();
     return false;
   }
@@ -209,50 +237,67 @@ bool downloadAndDisplayImage(const char* url) {
     return false;
   }
 
+  // Use getString() instead of direct stream reading - more reliable
   WiFiClient* stream = http.getStreamPtr();
-  size_t bytesRead = stream->readBytes(buffer, len);
+  
+  size_t bytesRead = 0;
+  unsigned long startTime = millis();
+  
+  while (http.connected() && bytesRead < len) {
+    size_t available = stream->available();
+    
+    if (available) {
+      int c = stream->read();
+      if (c >= 0) {
+        buffer[bytesRead++] = (uint8_t)c;
+        
+        // Progress indicator every 10KB
+        if (bytesRead % 10240 == 0) {
+          Serial.printf("Downloaded: %d/%d bytes\n", bytesRead, len);
+        }
+      }
+    } else {
+      // Check for timeout
+      if (millis() - startTime > 30000) {
+        Serial.println("Timeout while reading stream");
+        break;
+      }
+      delay(1);
+    }
+  }
+  
   http.end();
 
-  if (bytesRead != len) {
-    Serial.printf("Read size mismatch: expected %d, got %d\n", len, bytesRead);
+  Serial.printf("Final bytes read: %d (expected: %d)\n", bytesRead, len);
+  
+  if (bytesRead < 100) {
+    Serial.println("Downloaded data too small to be valid image");
     free(buffer);
     return false;
   }
 
+  // Print magic bytes
+  Serial.print("Magic bytes: ");
+  for (int i = 0; i < min(16, (int)bytesRead); i++) {
+    Serial.printf("%02X ", buffer[i]);
+  }
+  Serial.println();
+
   bool success = false;
 
-  if (contentType.indexOf("png") != -1) {
-    Serial.println("Content-Type indicates PNG format");
+  // PNG: 0x89 0x50 0x4E 0x47
+  if (bytesRead >= 4 && buffer[0] == 0x89 && buffer[1] == 0x50 &&
+      buffer[2] == 0x4E && buffer[3] == 0x47) {
+    Serial.println("Detected PNG format");
     success = canvas.drawPng(buffer, bytesRead, 0, 0);
   }
-  else if (contentType.indexOf("bmp") != -1 || contentType.indexOf("bitmap") != -1) {
-    Serial.println("Content-Type indicates BMP format");
+  // BMP: 'BM'
+  else if (bytesRead >= 2 && buffer[0] == 'B' && buffer[1] == 'M') {
+    Serial.println("Detected BMP format");
     success = canvas.drawBmp(buffer, bytesRead, 0, 0);
   }
-
-  // fallback to magic byte detection
-  if (!success) {
-    Serial.println("Falling back to magic byte detection...");
-
-    // PNG: 0x89 0x50 0x4E 0x47
-    if (bytesRead >= 4 && buffer[0] == 0x89 && buffer[1] == 0x50 &&
-        buffer[2] == 0x4E && buffer[3] == 0x47) {
-      Serial.println("Detected PNG format by magic bytes");
-      success = canvas.drawPng(buffer, bytesRead, 0, 0);
-    }
-    // BMP: 'BM'
-    else if (bytesRead >= 2 && buffer[0] == 'B' && buffer[1] == 'M') {
-      Serial.println("Detected BMP format by magic bytes");
-      success = canvas.drawBmp(buffer, bytesRead, 0, 0);
-    }
-    else {
-      Serial.println("Unknown image format");
-      Serial.print("Magic bytes: ");
-      for (int i = 0; i < min((size_t)8, bytesRead); i++) {
-        Serial.printf("%02X ", buffer[i]);
-      }
-      Serial.println();
-    }
+  else {
+    Serial.println("Unknown image format from magic bytes");
   }
 
   free(buffer);
@@ -277,9 +322,11 @@ void goToDeepSleep(int seconds) {
   esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)M5PAPER_WAKE_BUTTON, 0);  // wake on LOW
 
-  M5.Power.deepSleep(0);  // 0 = use ESP32's configured wake sources
+  Serial.flush();  // Make sure all serial output is sent before sleeping
+  delay(100);      // Give time for serial to flush
 
-  esp_deep_sleep_start();  // fallback
+  // Use ESP32 deep sleep directly instead of M5.Power.deepSleep()
+  esp_deep_sleep_start();
 }
 
 void loop() {
