@@ -380,6 +380,10 @@ void setup() {
   // skip arduino-esp32's redundant NVS writes of the AP config.
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  // Every cycle ends in deep sleep, so a background reconnect is never useful; worse, it
+  // races the disconnect()/rescan in tryFastConnect() and can reassociate with the very AP
+  // we just rejected for weak signal. Upstream added the same call in v1.8.13 (#401).
+  WiFi.setAutoReconnect(false);
   String hostname = wifiClientHostname();
   applyWifiHostname(hostname);
   Serial.printf("Hostname: %s\n", hostname.c_str());
