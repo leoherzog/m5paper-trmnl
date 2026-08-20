@@ -60,6 +60,11 @@ const int API_RETRY_TIMES[]  = {15, 30, 60};
 #define IMAGE_TIMEOUT_MAX_MS     65535   // uint16_t ceiling of HTTPClient::setTimeout
 #define MAX_IMAGE_SIZE           750000
 
+// The image timeout above is the total wall-clock budget for the download; this is the
+// separate "the stream has gone quiet" limit, so a server that trickles a byte every few
+// seconds can't hold us awake for the whole budget.
+#define IMAGE_STREAM_INACTIVITY_MS 15000
+
 // Survives deep sleep; lost only on full power loss, which self-heals on the next fetch.
 RTC_DATA_ATTR int  lastRefreshRate = 900;      // last server-issued cadence (seconds)
 RTC_DATA_ATTR int  wifiRetryCount  = 0;
@@ -307,13 +312,22 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
   }
 
   int len = http.getSize();
-  if (len <= 0 || len > MAX_IMAGE_SIZE) {
+  if (len == 0 || len > MAX_IMAGE_SIZE) {
     Serial.printf("Bad image length: %d\n", len);
     http.end();
     return false;
   }
 
-  uint8_t* buffer = allocImageBuffer(len);
+  // getSize() returns -1 for chunked transfer-encoding or a missing Content-Length. The
+  // body is still perfectly good, we just don't know its size up front, so allocate the
+  // ceiling and read until the server closes. (Upstream v1.8.14 falls back to
+  // HTTPClient::getString() here, which would put the image in the ESP32's ~300 KB
+  // internal heap; PSRAM has room to spare.)
+  bool chunked = (len < 0);
+  size_t capacity = chunked ? MAX_IMAGE_SIZE : (size_t)len;
+  if (chunked) Serial.println("No Content-Length; reading until the stream closes");
+
+  uint8_t* buffer = allocImageBuffer(capacity);
   if (!buffer) {
     Serial.println("Image buffer alloc failed");
     http.end();
@@ -321,15 +335,22 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
   }
 
   WiFiClient* stream = http.getStreamPtr();
-  int read = 0;
-  unsigned long lastData = millis();
-  while (read < len && (http.connected() || stream->available())) {
+  size_t read = 0;
+  unsigned long start = millis();
+  unsigned long lastData = start;
+  bool timedOut = false;
+  while (read < capacity && (http.connected() || stream->available())) {
     size_t avail = stream->available();
     if (avail) {
-      read += stream->readBytes(buffer + read, min(avail, (size_t)(len - read)));
+      read += stream->readBytes(buffer + read, min(avail, capacity - read));
       lastData = millis();
-    } else if (millis() - lastData > timeoutMs) {
-      Serial.println("Image stream timed out");
+    } else if (millis() - lastData > IMAGE_STREAM_INACTIVITY_MS) {
+      Serial.println("Image stream stalled");
+      timedOut = true;
+      break;
+    } else if (millis() - start > timeoutMs) {
+      Serial.println("Image download exceeded its time budget");
+      timedOut = true;
       break;
     } else {
       delay(1);
@@ -337,11 +358,17 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
   }
   http.end();
 
-  if (read != len) {
-    Serial.printf("Image read mismatch: got %d/%d\n", read, len);
+  // Without a Content-Length there is nothing to compare against, so the checks are:
+  // got something, finished cleanly, and didn't fill the ceiling (which means the body was
+  // truncated at MAX_IMAGE_SIZE rather than ending).
+  bool complete = chunked ? (read > 0 && !timedOut && read < capacity)
+                          : (read == (size_t)len);
+  if (!complete) {
+    Serial.printf("Image read incomplete: got %u/%d\n", (unsigned)read, len);
     free(buffer);
     return false;
   }
+  Serial.printf("Downloaded %u bytes in %lu ms\n", (unsigned)read, millis() - start);
 
   bool shown = showImageBuffer(buffer, read);
   free(buffer);
