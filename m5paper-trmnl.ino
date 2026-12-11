@@ -37,7 +37,10 @@ const char* WIFI_PASS = "Orange&Blue";
 #define M5PAPER_WAKE_BUTTON 38
 #define M5PAPER_MAIN_PWR_PIN 2  // main power MOS hold pin
 
-#define WIFI_TIMEOUT_MS 30000
+// Per attempt; a full-scan connect makes up to three. (port of upstream CONNECTION_TIMEOUT,
+// WIFI_CONNECTION_ATTEMPTS)
+#define WIFI_TIMEOUT_MS 15000
+#define WIFI_CONNECT_ATTEMPTS 3
 
 // A cached BSSID + channel lets WiFi.begin() skip the full channel scan, which is the
 // bulk of the awake time on a scheduled wake.
@@ -111,22 +114,43 @@ void applyWifiHostname(const String& hostname) {
   if (netif) esp_netif_set_hostname(netif, hostname.c_str());
 }
 
-// Returning early on CONNECT_FAILED / NO_SSID_AVAIL keeps a bad password or a vanished
-// AP from burning the full timeout awake.
-wl_status_t waitForWifi(unsigned long timeoutMs) {
-  // WiFi.status() is event-driven, so a failure status left over from the fast-connect
-  // attempt can still be latched when the full-scan begin() is issued. Ignore terminal
-  // failures until the new attempt has settled.
-  const unsigned long settleMs = 500;
+// Set from the WiFi event task. WiFi.status() can still hold a failure from the previous
+// attempt, so connects wait on these instead. (port of upstream WifiEventData)
+volatile bool wifiGotIp = false;
+volatile bool wifiDisconnected = false;
+volatile uint16_t wifiDisconnectReason = 0;
+
+void onWifiGotIp(WiFiEvent_t, WiFiEventInfo_t) { wifiGotIp = true; }
+
+void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+  // This station leaving on purpose: WiFi.disconnect(), or begin() and reconnect() dropping
+  // a live connection before they start.
+  if (info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_LEAVE) return;
+  wifiDisconnectReason = info.wifi_sta_disconnected.reason;
+  wifiDisconnected = true;
+}
+
+// Call right before each WiFi.begin().
+void resetWifiEvents() {
+  wifiGotIp = false;
+  wifiDisconnected = false;
+}
+
+// Returning on the first disconnect keeps a bad password or a vanished AP from burning the
+// full timeout awake.
+bool waitForWifi(unsigned long timeoutMs) {
   unsigned long start = millis();
-  for (;;) {
-    unsigned long elapsed = millis() - start;
-    wl_status_t s = WiFi.status();
-    if (s == WL_CONNECTED) return s;
-    if (elapsed > settleMs && (s == WL_CONNECT_FAILED || s == WL_NO_SSID_AVAIL)) return s;
-    if (elapsed > timeoutMs) return s;
+  while (millis() - start < timeoutMs) {
+    if (wifiGotIp) return true;
+    if (wifiDisconnected) {
+      Serial.printf("WiFi attempt failed: %s\n",
+                    WiFi.disconnectReasonName((wifi_err_reason_t)wifiDisconnectReason));
+      return false;
+    }
     delay(100);
   }
+  Serial.println("WiFi attempt timed out");
+  return false;
 }
 
 // Bypassed when the periodic roam scan is due, so the device can still move to a nearer
@@ -144,9 +168,10 @@ bool tryFastConnect() {
                 cachedChannel, cachedBssid[0], cachedBssid[1], cachedBssid[2],
                 cachedBssid[3], cachedBssid[4], cachedBssid[5]);
   WiFi.setScanMethod(WIFI_FAST_SCAN);
+  resetWifiEvents();
   WiFi.begin(WIFI_SSID, WIFI_PASS, cachedChannel, cachedBssid);
 
-  if (waitForWifi(WIFI_FAST_CONNECT_TIMEOUT_MS) == WL_CONNECTED) {
+  if (waitForWifi(WIFI_FAST_CONNECT_TIMEOUT_MS)) {
     int32_t rssi = WiFi.RSSI();
     if (rssi >= WIFI_FAST_CONNECT_MIN_RSSI) {
       Serial.printf("Fast connect succeeded, RSSI %d dBm\n", (int)rssi);
@@ -160,6 +185,23 @@ bool tryFastConnect() {
 
   WiFi.disconnect();
   delay(100);
+  return false;
+}
+
+// arduino-esp32 defaults to WIFI_FAST_SCAN, which takes the *first* AP found regardless of
+// signal, so a mesh/repeater network can latch onto a distant one. waitForWifi() returns on
+// the first disconnect, which is often transient, so this retries 2 s and then 4 s later.
+// (port of upstream tryConnectWithRetries)
+bool connectFullScan() {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  for (int attempt = 0; attempt < WIFI_CONNECT_ATTEMPTS; attempt++) {
+    resetWifiEvents();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    if (waitForWifi(WIFI_TIMEOUT_MS)) return true;
+    WiFi.disconnect();
+    if (attempt < WIFI_CONNECT_ATTEMPTS - 1) delay(2000UL << attempt);
+  }
   return false;
 }
 
@@ -421,6 +463,8 @@ void setup() {
   // races the disconnect()/rescan in tryFastConnect() and can reassociate with the very AP
   // we just rejected for weak signal. Upstream added the same call in v1.8.13 (#401).
   WiFi.setAutoReconnect(false);
+  WiFi.onEvent(onWifiGotIp, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   String hostname = wifiClientHostname();
   applyWifiHostname(hostname);
   Serial.printf("Hostname: %s\n", hostname.c_str());
@@ -429,13 +473,8 @@ void setup() {
   // we have new content (or an actual error) to show.
   bool usedFullScan = false;
   if (!tryFastConnect()) {
-    // arduino-esp32 defaults to WIFI_FAST_SCAN, which takes the *first* AP found
-    // regardless of signal, so a mesh/repeater network can latch onto a distant one.
     usedFullScan = true;
-    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    if (waitForWifi(WIFI_TIMEOUT_MS) != WL_CONNECTED) {
+    if (!connectFullScan()) {
       Serial.println("WiFi failed; backing off and sleeping...");
       wifiErrorSleep();
     }
