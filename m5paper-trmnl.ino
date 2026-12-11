@@ -299,6 +299,48 @@ void wifiErrorSleep() {
   goToDeepSleep(seconds);
 }
 
+// A write-only Stream into a fixed buffer, for HTTPClient::writeToStream(). Writing past
+// capacity or past the time budget fails, which writeToStream() reports as
+// HTTPC_ERROR_STREAM_WRITE. writeToStream() itself only limits the gap between reads, so the
+// budget is what stops a server that trickles a byte every few seconds.
+// (port of upstream BodyBufferStream)
+class BodyBufferStream : public Stream {
+ public:
+  BodyBufferStream(uint8_t* buffer, size_t capacity, unsigned long budgetMs)
+      : _buffer(buffer), _capacity(capacity), _budgetMs(budgetMs), _start(millis()) {}
+
+  size_t write(const uint8_t* data, size_t len) override {
+    if (millis() - _start > _budgetMs) {
+      _timedOut = true;
+      return 0;
+    }
+    if (len > _capacity - _size) {
+      _overflowed = true;
+      return 0;
+    }
+    memcpy(_buffer + _size, data, len);
+    _size += len;
+    return len;
+  }
+  size_t write(uint8_t data) override { return write(&data, 1); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+
+  size_t size() const { return _size; }
+  bool overflowed() const { return _overflowed; }
+  bool timedOut() const { return _timedOut; }
+
+ private:
+  uint8_t* _buffer;
+  size_t _capacity;
+  unsigned long _budgetMs;
+  unsigned long _start;
+  size_t _size = 0;
+  bool _overflowed = false;
+  bool _timedOut = false;
+};
+
 uint8_t* allocImageBuffer(size_t len) {
   uint8_t* b = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
   if (!b) b = (uint8_t*)malloc(len);
@@ -370,14 +412,10 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
     return false;
   }
 
-  // getSize() returns -1 for chunked transfer-encoding or a missing Content-Length. The
-  // body is still perfectly good, we just don't know its size up front, so allocate the
-  // ceiling and read until the server closes. (Upstream v1.8.14 falls back to
-  // HTTPClient::getString() here, which would put the image in the ESP32's ~300 KB
-  // internal heap; PSRAM has room to spare.)
-  bool chunked = (len < 0);
-  size_t capacity = chunked ? MAX_IMAGE_SIZE : (size_t)len;
-  if (chunked) Serial.println("No Content-Length; reading until the stream closes");
+  // getSize() returns -1 for chunked transfer-encoding or a missing Content-Length; allocate
+  // the ceiling in PSRAM then.
+  bool lengthKnown = (len > 0);
+  size_t capacity = lengthKnown ? (size_t)len : MAX_IMAGE_SIZE;
 
   uint8_t* buffer = allocImageBuffer(capacity);
   if (!buffer) {
@@ -386,36 +424,48 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
     return false;
   }
 
-  WiFiClient* stream = http.getStreamPtr();
   size_t read = 0;
   unsigned long start = millis();
-  unsigned long lastData = start;
-  bool timedOut = false;
-  while (read < capacity && (http.connected() || stream->available())) {
-    size_t avail = stream->available();
-    if (avail) {
-      read += stream->readBytes(buffer + read, min(avail, capacity - read));
-      lastData = millis();
-    } else if (millis() - lastData > IMAGE_STREAM_INACTIVITY_MS) {
-      Serial.println("Image stream stalled");
-      timedOut = true;
-      break;
-    } else if (millis() - start > timeoutMs) {
-      Serial.println("Image download exceeded its time budget");
-      timedOut = true;
-      break;
-    } else {
-      delay(1);
+  if (lengthKnown) {
+    WiFiClient* stream = http.getStreamPtr();
+    unsigned long lastData = start;
+    while (read < capacity && (http.connected() || stream->available())) {
+      size_t avail = stream->available();
+      if (avail) {
+        read += stream->readBytes(buffer + read, min(avail, capacity - read));
+        lastData = millis();
+      } else if (millis() - lastData > IMAGE_STREAM_INACTIVITY_MS) {
+        Serial.println("Image stream stalled");
+        break;
+      } else if (millis() - start > timeoutMs) {
+        Serial.println("Image download exceeded its time budget");
+        break;
+      } else {
+        delay(1);
+      }
     }
+  } else {
+    // The raw stream would keep chunk-size lines in the image. writeToStream() decodes them
+    // and fails when a chunked body is cut off. A body with neither a length nor chunking
+    // just ends at the close, so a cut one surfaces later as a decode failure.
+    // (port of upstream #570, #675)
+    Serial.println("No Content-Length; using writeToStream()");
+    BodyBufferStream sink(buffer, capacity, timeoutMs);
+    int written = http.writeToStream(&sink);
+    if (written < 0) {
+      Serial.printf("Image read failed: %s\n",
+                    sink.overflowed() ? "over MAX_IMAGE_SIZE"
+                    : sink.timedOut() ? "over its time budget"
+                                      : http.errorToString(written).c_str());
+      http.end();
+      free(buffer);
+      return false;
+    }
+    read = sink.size();
   }
   http.end();
 
-  // Without a Content-Length there is nothing to compare against, so the checks are:
-  // got something, finished cleanly, and didn't fill the ceiling (which means the body was
-  // truncated at MAX_IMAGE_SIZE rather than ending).
-  bool complete = chunked ? (read > 0 && !timedOut && read < capacity)
-                          : (read == (size_t)len);
-  if (!complete) {
+  if (read == 0 || (lengthKnown && read != (size_t)len)) {
     Serial.printf("Image read incomplete: got %u/%d\n", (unsigned)read, len);
     free(buffer);
     return false;
