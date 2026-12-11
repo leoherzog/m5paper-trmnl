@@ -13,6 +13,7 @@
 #include <esp_sleep.h>
 #include <esp_heap_caps.h>
 #include <esp_netif.h>
+#include <esp_timer.h>
 #include <driver/gpio.h>
 
 #define TRMNL_API_KEY "mR4qjBffdHwITBfySFNrnA"
@@ -36,6 +37,9 @@ const char* WIFI_PASS = "Orange&Blue";
 // the line LOW like any momentary button, so it wakes us and forces an immediate refresh.
 #define M5PAPER_WAKE_BUTTON 38
 #define M5PAPER_MAIN_PWR_PIN 2  // main power MOS hold pin
+
+// A wake still running after this has hung. (port of upstream AWAKE_TIME_LIMIT_MS, #718)
+#define AWAKE_TIME_LIMIT_MS (20UL * 60 * 1000)
 
 // Per attempt; a full-scan connect makes up to three. (port of upstream CONNECTION_TIMEOUT,
 // WIFI_CONNECTION_ATTEMPTS)
@@ -113,6 +117,22 @@ struct HttpResponse {
   uint8_t* body = nullptr;  // NUL-terminated past len; the caller frees it
   size_t len = 0;
 };
+
+// A panic reset, so the next boot can report it.
+void awakeTimeLimitReached(void*) { esp_system_abort("Awake time limit reached"); }
+
+// (port of upstream awake_time_limit_start)
+void startAwakeTimeLimit() {
+  esp_timer_create_args_t args = {};
+  args.callback = awakeTimeLimitReached;
+  args.name = "awake_limit";
+  esp_timer_handle_t timer;
+  if (esp_timer_create(&args, &timer) == ESP_OK) {
+    esp_timer_start_once(timer, (uint64_t)AWAKE_TIME_LIMIT_MS * 1000);
+  } else {
+    Serial.println("Awake time limit timer not created");
+  }
+}
 
 const char* wakeupSource() {
   switch (esp_sleep_get_wakeup_cause()) {
@@ -605,6 +625,7 @@ void addImageAuthHeaders(HTTPClient& http) {
 void setup() {
   bootMillis = millis();
   Serial.begin(115200);
+  startAwakeTimeLimit();
 
   auto cfg = M5.config();
   // The GPIO2 main-power hold is asserted automatically by M5.begin() via M5Unified's
@@ -612,6 +633,9 @@ void setup() {
   cfg.output_power = true;
   cfg.internal_rtc = true;
   M5.begin(cfg);
+  // Held from boot, not just through sleep: a panic restart from the awake limit would
+  // otherwise drop main power on battery. M5.begin() has already driven it high.
+  gpio_hold_en((gpio_num_t)M5PAPER_MAIN_PWR_PIN);
 
   M5.Display.setRotation(DISPLAY_ROTATION);
   M5.Display.setEpdMode(epd_mode_t::epd_quality);
