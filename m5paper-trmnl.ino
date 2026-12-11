@@ -511,8 +511,10 @@ FetchResult httpGetOnce(const String& url, void (*addHeaders)(HTTPClient&), bool
 }
 
 // Retrying the same request only helps when the failure is usually transient: no response at
-// all, 408 (the server gave up waiting), or 5xx. (port of upstream shouldFastRetry)
-bool shouldFastRetry(int code) {
+// all, 408 (the server gave up waiting), 5xx, or a body cut short even after a 200.
+// (port of upstream shouldFastRetry, #764)
+bool shouldFastRetry(int code, FetchResult result) {
+  if (result == FETCH_CUT_SHORT) return true;
   return code <= 0 || code == 408 || (code >= 500 && code < 600);
 }
 
@@ -523,7 +525,7 @@ FetchResult httpGet(const String& url, void (*addHeaders)(HTTPClient&), bool acc
   FetchResult result = FETCH_HTTP_ERROR;
   for (int attempt = 1; attempt <= HTTP_FAST_RETRY_ATTEMPTS; attempt++) {
     result = httpGetOnce(url, addHeaders, accept429, timeoutMs, resp);
-    if (result == FETCH_OK || !shouldFastRetry(resp.code)) return result;
+    if (result == FETCH_OK || !shouldFastRetry(resp.code, result)) return result;
     Serial.printf("GET attempt %d/%d failed\n", attempt, HTTP_FAST_RETRY_ATTEMPTS);
     if (attempt < HTTP_FAST_RETRY_ATTEMPTS) delay(HTTP_FAST_RETRY_DELAY_MS);
   }
