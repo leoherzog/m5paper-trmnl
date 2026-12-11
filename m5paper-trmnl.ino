@@ -52,10 +52,12 @@ const char* WIFI_PASS = "Orange&Blue";
 // uses the server-issued friendly_id, which a BYOD sketch never receives.
 #define HOSTNAME_PREFIX "TRMNL"
 
-// Escalating backoff ladders (seconds).
-const int WIFI_RETRY_TIMES[] = {60, 180, 300};
-const int API_RETRY_TIMES[]  = {15, 30, 60};
-#define API_FALLBACK_SLEEP 900
+// Slow retries after a failed wake. A timer wake keeps the current image through an hour of
+// them before showing the error; a button or power-on wake shows it at once. Wi-Fi failures
+// never stop retrying. (port of upstream refresh_interval.h, #635, #730)
+#define SLOW_RETRY_SEC         300  // every failure retries in 5 minutes
+#define WIFI_LONG_RETRY_SEC    900  // the Wi-Fi retry after each hour of failures
+#define MAX_QUIET_SLOW_RETRIES 12   // 12 tries x 5 minutes = 1 hour
 
 #define HTTP_TIMEOUT_MS          15000
 #define HTTP_FAST_RETRY_ATTEMPTS 5
@@ -70,8 +72,8 @@ const int API_RETRY_TIMES[]  = {15, 30, 60};
 
 // Survives deep sleep; lost only on full power loss, which self-heals on the next fetch.
 RTC_DATA_ATTR int  lastRefreshRate = 900;      // last server-issued cadence (seconds)
-RTC_DATA_ATTR int  wifiRetryCount  = 0;
-RTC_DATA_ATTR int  apiRetryCount   = 0;
+RTC_DATA_ATTR int  wifiRetryCount  = 0;        // consecutive wakes whose Wi-Fi connect failed
+RTC_DATA_ATTR int  apiRetryCount   = 0;        // consecutive wakes whose request failed
 RTC_DATA_ATTR uint32_t notReadyStreak = 0;     // consecutive not-ready (202/500) responses
 RTC_DATA_ATTR char lastImageKey[256] = "";     // identifies the image currently on the panel
 RTC_DATA_ATTR bool usedCachedImage = false;    // last cycle skipped the redraw (Image-Cached header)
@@ -89,6 +91,7 @@ RTC_DATA_ATTR uint32_t secsSinceFullScan = WIFI_FULL_SCAN_INTERVAL_SEC;
 unsigned long bootMillis = 0;
 float batteryVoltage = 0.0f;
 const char* updateSource = "powercycle";
+bool showErrorsNow = true;  // not a timer wake, so errors skip the quiet retries
 
 // Declared above the first function: the Arduino builder inserts its generated prototypes
 // there, and some of them use these types.
@@ -277,23 +280,17 @@ void goToDeepSleep(int seconds) {
   esp_deep_sleep_start();
 }
 
-// No timer wake source, so a dead AP can't drain the battery with periodic wake-ups.
-void goToDeepSleepButtonOnly() {
-  Serial.println("Retries exhausted; sleeping until button press only...");
-  prepareForSleep();
-  esp_deep_sleep_start();
-}
-
-// 15/30/60 -> 900s fallback.
-void apiErrorSleep() {
-  int seconds;
-  if (apiRetryCount < (int)(sizeof(API_RETRY_TIMES) / sizeof(API_RETRY_TIMES[0]))) {
-    seconds = API_RETRY_TIMES[apiRetryCount];
-    apiRetryCount++;
-  } else {
-    seconds = API_FALLBACK_SLEEP;
+// A request that failed after its fast retries. From the 12th failed wake in a row the error
+// shows on every one. (port of upstream applyRetryPolicy)
+void requestFailedSleep(const char* title, const char* detail) {
+  if (showErrorsNow) {
+    // Leaves the count alone and keeps whichever interval was already due.
+    showError(title, detail);
+    goToDeepSleep(apiRetryCount > 0 ? SLOW_RETRY_SEC : lastRefreshRate);
   }
-  goToDeepSleep(seconds);
+  if (apiRetryCount >= MAX_QUIET_SLOW_RETRIES - 1) showError(title, detail);
+  apiRetryCount++;
+  goToDeepSleep(SLOW_RETRY_SEC);
 }
 
 // A server that says "not ready" (202 = no plugin attached, 500 = transient) may stay that
@@ -306,19 +303,20 @@ int notReadySleep(uint32_t streak) {
   return 3600;                    // then hourly
 }
 
-// 60/180/300 -> button-only.
+// The 12th failed connect in a row shows the error, waits 15 minutes and starts another quiet
+// hour. (port of upstream wifiErrorDeepSleep)
 void wifiErrorSleep() {
-  showError("Wi-Fi connection failed", "Will retry automatically");
   // The cached AP just proved unreachable; drop the hint so the next wake goes straight
   // to a full scan instead of repeating the same doomed probe.
   cachedChannel = 0;
-  int count = (int)(sizeof(WIFI_RETRY_TIMES) / sizeof(WIFI_RETRY_TIMES[0]));
-  if (wifiRetryCount >= count) {
-    goToDeepSleepButtonOnly();
+  bool limit = wifiRetryCount >= MAX_QUIET_SLOW_RETRIES - 1;
+  if (showErrorsNow || limit) showError("Wi-Fi connection failed", "Will retry automatically");
+  if (limit) {
+    wifiRetryCount = 0;
+    goToDeepSleep(WIFI_LONG_RETRY_SEC);
   }
-  int seconds = WIFI_RETRY_TIMES[wifiRetryCount];
   wifiRetryCount++;
-  goToDeepSleep(seconds);
+  goToDeepSleep(SLOW_RETRY_SEC);
 }
 
 // A write-only Stream into a fixed buffer, for HTTPClient::writeToStream(). Writing past
@@ -584,6 +582,7 @@ void setup() {
   Serial.printf("Battery: %d%%, %.2f V\n", M5.Power.getBatteryLevel(), batteryVoltage);
 
   updateSource = wakeupSource();
+  showErrorsNow = (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER);
   Serial.printf("Wake source: %s\n", updateSource);
 
   Serial.println("Connecting to WiFi...");
@@ -631,8 +630,7 @@ void setup() {
 
   if (apiResult != FETCH_OK) {
     Serial.printf("TRMNL GET failed, code %d\n", api.code);
-    showError("Server unreachable", "Retrying with backoff");
-    apiErrorSleep();
+    requestFailedSleep("Server unreachable", "Will retry automatically");
   }
 
   // A const char* input makes ArduinoJson copy every string, so the body can go right away.
@@ -641,15 +639,14 @@ void setup() {
   free(api.body);
   if (err) {
     Serial.printf("JSON parse error: %s\n", err.c_str());
-    showError("Bad server response", "Could not parse data");
-    apiErrorSleep();
+    requestFailedSleep("Bad server response", "Could not parse data");
   }
 
   int respRefresh = doc["refresh_rate"] | 0;
 
   unsigned int status = doc["status"] | 0;
   if (status != 0) {
-    // The server responded, so the API path itself is healthy: clear the backoff.
+    // The server responded, so the API path itself is healthy: clear the failure count.
     apiRetryCount = 0;
     if (status == 202 || status == 500) {
       // 202 = plugin not attached yet; 500 = transient server error. Poll again soon, but
@@ -667,15 +664,14 @@ void setup() {
     }
   }
 
-  // Reached only when status == 0: every branch above sleeps and never returns.
-  apiRetryCount = 0;
+  // Reached only when status == 0: every branch above sleeps and never returns. The failure
+  // count resets only once the image is handled, so a failing download still counts.
   notReadyStreak = 0;  // real content, so the not-ready ladder starts over next time
 
   const char* imageUrl = doc["image_url"];
   if (!imageUrl || strlen(imageUrl) == 0) {
-    Serial.println("No image_url in response; backing off");
-    showError("No image from server", "Will retry");
-    apiErrorSleep();
+    Serial.println("No image_url in response");
+    requestFailedSleep("No image from server", "Will retry");
   }
 
   int refreshSec = respRefresh > 0 ? respRefresh : 900;  // default 15 min if missing
@@ -695,6 +691,7 @@ void setup() {
     // short-circuits a manual refresh.
     Serial.println("Image unchanged; skipping redraw.");
     usedCachedImage = true;
+    apiRetryCount = 0;
     goToDeepSleep(refreshSec);
   }
 
@@ -711,12 +708,18 @@ void setup() {
   HttpResponse image;
   FetchResult imageResult = httpGet(url, url.startsWith(API_BASE_URL) ? addImageAuthHeaders : nullptr,
                                     false, imageTimeout, image);
+  if (imageResult == FETCH_HTTP_ERROR) {
+    // The API answered and only the image host failed, so this isn't a failed request: show
+    // it now and wait for the next scheduled refresh. (port of upstream #635)
+    showError("Image failed to load", "Will retry");
+    apiRetryCount = 0;
+    goToDeepSleep(refreshSec);
+  }
   bool shown = (imageResult == FETCH_OK) && showImageBuffer(image.body, image.len);
   free(image.body);
-  if (!shown) {
-    showError("Image failed to load", "Will retry");
-    apiErrorSleep();
-  }
+  if (!shown) requestFailedSleep("Image failed to load", "Will retry");
+
+  apiRetryCount = 0;
 
   usedCachedImage = false;
   strncpy(lastImageKey, cacheKey, sizeof(lastImageKey) - 1);
