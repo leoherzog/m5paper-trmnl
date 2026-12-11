@@ -41,6 +41,7 @@ const char* WIFI_PASS = "Orange&Blue";
 // WIFI_CONNECTION_ATTEMPTS)
 #define WIFI_TIMEOUT_MS 15000
 #define WIFI_CONNECT_ATTEMPTS 3
+#define WIFI_RECONNECT_TIMEOUT_MS 10000
 
 // A cached BSSID + channel lets WiFi.begin() skip the full channel scan, which is the
 // bulk of the awake time on a scheduled wake.
@@ -228,6 +229,16 @@ bool connectFullScan() {
     if (attempt < WIFI_CONNECT_ATTEMPTS - 1) delay(2000UL << attempt);
   }
   return false;
+}
+
+// Auto-reconnect is off, so a connection that drops between requests stays down until this
+// brings it back. (port of upstream ensureWifiConnected, #732)
+void ensureWifiConnected() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  Serial.println("WiFi dropped; reconnecting");
+  resetWifiEvents();
+  WiFi.reconnect();
+  if (!waitForWifi(WIFI_RECONNECT_TIMEOUT_MS)) connectFullScan();
 }
 
 void cacheFastConnectHint(bool usedFullScan) {
@@ -555,6 +566,7 @@ FetchResult httpGet(const String& url, void (*addHeaders)(HTTPClient&), bool acc
                     uint16_t timeoutMs, HttpResponse& resp) {
   FetchResult result = FETCH_HTTP_ERROR;
   for (int attempt = 1; attempt <= HTTP_FAST_RETRY_ATTEMPTS; attempt++) {
+    ensureWifiConnected();
     result = httpGetOnce(url, addHeaders, accept429, timeoutMs, resp);
     if (result == FETCH_OK || !shouldFastRetry(resp.code, result)) return result;
     Serial.printf("GET attempt %d/%d failed\n", attempt, HTTP_FAST_RETRY_ATTEMPTS);
