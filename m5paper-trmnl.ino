@@ -66,7 +66,7 @@ const int API_RETRY_TIMES[]  = {15, 30, 60};
 
 // A request's timeout above is also the total wall-clock budget for its body; this is the
 // separate "the stream has gone quiet" limit, for API and image bodies alike.
-#define IMAGE_STREAM_INACTIVITY_MS 15000
+#define IMAGE_STREAM_INACTIVITY_MS 30000
 
 // Survives deep sleep; lost only on full power loss, which self-heals on the next fetch.
 RTC_DATA_ATTR int  lastRefreshRate = 900;      // last server-issued cadence (seconds)
