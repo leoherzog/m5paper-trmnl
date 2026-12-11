@@ -58,13 +58,14 @@ const int API_RETRY_TIMES[]  = {15, 30, 60};
 #define API_FALLBACK_SLEEP 900
 
 #define HTTP_TIMEOUT_MS          15000
+#define HTTP_FAST_RETRY_ATTEMPTS 5
+#define HTTP_FAST_RETRY_DELAY_MS 2000
 #define IMAGE_TIMEOUT_DEFAULT_MS 30000
 #define IMAGE_TIMEOUT_MAX_MS     65535   // uint16_t ceiling of HTTPClient::setTimeout
 #define MAX_IMAGE_SIZE           750000
 
-// The image timeout above is the total wall-clock budget for the download; this is the
-// separate "the stream has gone quiet" limit, so a server that trickles a byte every few
-// seconds can't hold us awake for the whole budget.
+// A request's timeout above is also the total wall-clock budget for its body; this is the
+// separate "the stream has gone quiet" limit, for API and image bodies alike.
 #define IMAGE_STREAM_INACTIVITY_MS 15000
 
 // Survives deep sleep; lost only on full power loss, which self-heals on the next fetch.
@@ -87,6 +88,27 @@ RTC_DATA_ATTR uint32_t secsSinceFullScan = WIFI_FULL_SCAN_INTERVAL_SEC;
 
 unsigned long bootMillis = 0;
 float batteryVoltage = 0.0f;
+const char* updateSource = "powercycle";
+
+// Declared above the first function: the Arduino builder inserts its generated prototypes
+// there, and some of them use these types.
+
+// How a GET ended, after its fast retries. (port of upstream https_request_err_e, the cases
+// this client can hit)
+enum FetchResult {
+  FETCH_OK,
+  FETCH_HTTP_ERROR,  // no response, or a status the caller doesn't accept; see code
+  FETCH_CUT_SHORT,   // the body stopped before it was complete
+  FETCH_TOO_BIG,
+  FETCH_EMPTY,
+  FETCH_NO_MEMORY,
+};
+
+struct HttpResponse {
+  int code = 0;             // HTTP status, or a negative HTTPClient error
+  uint8_t* body = nullptr;  // NUL-terminated past len; the caller frees it
+  size_t len = 0;
+};
 
 const char* wakeupSource() {
   switch (esp_sleep_get_wakeup_cause()) {
@@ -379,37 +401,12 @@ bool showImageBuffer(uint8_t* buf, size_t len) {
   return ok;
 }
 
-bool downloadImage(const String& url, unsigned long timeoutMs) {
-  WiFiClientSecure client;
-  client.setInsecure();  // no on-device CA bundle / NTP; skip cert verification
-
-  HTTPClient http;
-  http.begin(client, url);
-  http.setTimeout(timeoutMs);
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setReuse(false);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-
-  http.addHeader("Accept-Encoding", "identity");  // raw image bytes, no compression
-  // Auth is only needed when the image is hosted on the API server itself; CDN-hosted
-  // images need none. Matches upstream buildImageHeaders().
-  if (url.startsWith(API_BASE_URL)) {
-    http.addHeader("ID", WiFi.macAddress());
-    http.addHeader("Access-Token", TRMNL_API_KEY);
-  }
-
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    Serial.printf("Image GET failed: %d\n", code);
-    http.end();
-    return false;
-  }
-
+FetchResult readBody(HTTPClient& http, unsigned long timeoutMs, HttpResponse& resp) {
   int len = http.getSize();
-  if (len == 0 || len > MAX_IMAGE_SIZE) {
-    Serial.printf("Bad image length: %d\n", len);
-    http.end();
-    return false;
+  if (len == 0) return FETCH_EMPTY;
+  if (len > MAX_IMAGE_SIZE) {
+    Serial.printf("Body too big: %d bytes\n", len);
+    return FETCH_TOO_BIG;
   }
 
   // getSize() returns -1 for chunked transfer-encoding or a missing Content-Length; allocate
@@ -417,17 +414,20 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
   bool lengthKnown = (len > 0);
   size_t capacity = lengthKnown ? (size_t)len : MAX_IMAGE_SIZE;
 
-  uint8_t* buffer = allocImageBuffer(capacity);
+  uint8_t* buffer = allocImageBuffer(capacity + 1);  // + a NUL, so a JSON body is also a C string
   if (!buffer) {
-    Serial.println("Image buffer alloc failed");
-    http.end();
-    return false;
+    Serial.println("Body buffer alloc failed");
+    return FETCH_NO_MEMORY;
   }
 
   size_t read = 0;
   unsigned long start = millis();
   if (lengthKnown) {
     WiFiClient* stream = http.getStreamPtr();
+    if (!stream) {  // closed right after the headers
+      free(buffer);
+      return FETCH_CUT_SHORT;
+    }
     unsigned long lastData = start;
     while (read < capacity && (http.connected() || stream->available())) {
       size_t avail = stream->available();
@@ -435,46 +435,126 @@ bool downloadImage(const String& url, unsigned long timeoutMs) {
         read += stream->readBytes(buffer + read, min(avail, capacity - read));
         lastData = millis();
       } else if (millis() - lastData > IMAGE_STREAM_INACTIVITY_MS) {
-        Serial.println("Image stream stalled");
+        Serial.println("Stream stalled");
         break;
       } else if (millis() - start > timeoutMs) {
-        Serial.println("Image download exceeded its time budget");
+        Serial.println("Download exceeded its time budget");
         break;
       } else {
         delay(1);
       }
     }
   } else {
-    // The raw stream would keep chunk-size lines in the image. writeToStream() decodes them
+    // The raw stream would keep chunk-size lines in the body. writeToStream() decodes them
     // and fails when a chunked body is cut off. A body with neither a length nor chunking
-    // just ends at the close, so a cut one surfaces later as a decode failure.
+    // just ends at the close, so a cut one surfaces later as a parse or decode failure.
     // (port of upstream #570, #675)
     Serial.println("No Content-Length; using writeToStream()");
     BodyBufferStream sink(buffer, capacity, timeoutMs);
     int written = http.writeToStream(&sink);
     if (written < 0) {
-      Serial.printf("Image read failed: %s\n",
+      Serial.printf("Body read failed: %s\n",
                     sink.overflowed() ? "over MAX_IMAGE_SIZE"
                     : sink.timedOut() ? "over its time budget"
                                       : http.errorToString(written).c_str());
-      http.end();
       free(buffer);
-      return false;
+      return sink.overflowed() ? FETCH_TOO_BIG : FETCH_CUT_SHORT;
     }
     read = sink.size();
   }
-  http.end();
 
-  if (read == 0 || (lengthKnown && read != (size_t)len)) {
-    Serial.printf("Image read incomplete: got %u/%d\n", (unsigned)read, len);
+  if (lengthKnown && read != (size_t)len) {
+    Serial.printf("Body incomplete: got %u/%d\n", (unsigned)read, len);
     free(buffer);
-    return false;
+    return FETCH_CUT_SHORT;
   }
-  Serial.printf("Downloaded %u bytes in %lu ms\n", (unsigned)read, millis() - start);
+  if (read == 0) {
+    free(buffer);
+    return FETCH_EMPTY;
+  }
+  buffer[read] = '\0';
+  resp.body = buffer;
+  resp.len = read;
+  Serial.printf("Received %u bytes in %lu ms\n", (unsigned)read, millis() - start);
+  return FETCH_OK;
+}
 
-  bool shown = showImageBuffer(buffer, read);
-  free(buffer);
-  return shown;
+// timeoutMs is both the read timeout and the body's total budget.
+FetchResult httpGetOnce(const String& url, void (*addHeaders)(HTTPClient&), bool accept429,
+                        uint16_t timeoutMs, HttpResponse& resp) {
+  WiFiClientSecure client;
+  client.setInsecure();  // no on-device CA bundle / NTP; skip cert verification
+
+  HTTPClient http;
+  resp.code = 0;
+  if (!http.begin(client, url)) {
+    Serial.printf("Bad URL: %s\n", url.c_str());
+    return FETCH_HTTP_ERROR;
+  }
+  http.setTimeout(timeoutMs);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setReuse(false);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.addHeader("Accept-Encoding", "identity");  // plain bytes for both JSON and image bodies
+  if (addHeaders) addHeaders(http);
+
+  resp.code = http.GET();
+  bool accepted = (resp.code >= 200 && resp.code < 300) || (accept429 && resp.code == 429);
+  if (!accepted) {
+    Serial.printf("GET failed, code %d\n", resp.code);
+    http.end();
+    return FETCH_HTTP_ERROR;
+  }
+  FetchResult result = readBody(http, timeoutMs, resp);
+  http.end();
+  return result;
+}
+
+// Retrying the same request only helps when the failure is usually transient: no response at
+// all, 408 (the server gave up waiting), or 5xx. (port of upstream shouldFastRetry)
+bool shouldFastRetry(int code) {
+  return code <= 0 || code == 408 || (code >= 500 && code < 600);
+}
+
+// A GET that retries transient failures within this wake. On FETCH_OK the caller frees
+// resp.body. (port of upstream HttpRetryRequest::execute)
+FetchResult httpGet(const String& url, void (*addHeaders)(HTTPClient&), bool accept429,
+                    uint16_t timeoutMs, HttpResponse& resp) {
+  FetchResult result = FETCH_HTTP_ERROR;
+  for (int attempt = 1; attempt <= HTTP_FAST_RETRY_ATTEMPTS; attempt++) {
+    result = httpGetOnce(url, addHeaders, accept429, timeoutMs, resp);
+    if (result == FETCH_OK || !shouldFastRetry(resp.code)) return result;
+    Serial.printf("GET attempt %d/%d failed\n", attempt, HTTP_FAST_RETRY_ATTEMPTS);
+    if (attempt < HTTP_FAST_RETRY_ATTEMPTS) delay(HTTP_FAST_RETRY_DELAY_MS);
+  }
+  return result;
+}
+
+void addDisplayHeaders(HTTPClient& http) {
+  http.addHeader("Access-Token", TRMNL_API_KEY);
+  http.addHeader("ID", WiFi.macAddress());
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Update-Source", updateSource);
+  http.addHeader("Battery-Voltage", String(batteryVoltage, 2));
+  int charging = (int)M5.Power.isCharging();  // 0 discharging, 1 charging, 2 unknown
+  if (charging == 0 || charging == 1) {
+    http.addHeader("Battery-Charging", charging == 1 ? "1" : "0");
+  }
+  http.addHeader("RSSI", String(WiFi.RSSI()));
+  http.addHeader("Model", DEVICE_MODEL);
+  http.addHeader("Width", String(DISPLAY_WIDTH));
+  http.addHeader("Height", String(DISPLAY_HEIGHT));
+  http.addHeader("Refresh-Rate", String(lastRefreshRate));
+  http.addHeader("Image-Cached", usedCachedImage ? "true" : "false");
+  http.addHeader("Wake-Time", String(prevWakeTime));
+  http.addHeader("WiFi-Band", "2.4");  // 2.4GHz-only radio; server appends " GHz"
+}
+
+// Auth is only needed when the image is hosted on the API server itself; CDN-hosted
+// images need none. Matches upstream buildImageHeaders().
+void addImageAuthHeaders(HTTPClient& http) {
+  http.addHeader("ID", WiFi.macAddress());
+  http.addHeader("Access-Token", TRMNL_API_KEY);
 }
 
 void setup() {
@@ -501,7 +581,7 @@ void setup() {
   batteryVoltage = M5.Power.getBatteryVoltage() / 1000.0f;  // mV -> V
   Serial.printf("Battery: %d%%, %.2f V\n", M5.Power.getBatteryLevel(), batteryVoltage);
 
-  const char* updateSource = wakeupSource();
+  updateSource = wakeupSource();
   Serial.printf("Wake source: %s\n", updateSource);
 
   Serial.println("Connecting to WiFi...");
@@ -536,62 +616,27 @@ void setup() {
   wifiRetryCount = 0;
 
   Serial.println("Requesting display JSON from TRMNL...");
-  WiFiClientSecure client;
-  client.setInsecure();
+  // 429 is accepted because its body still carries a refresh_rate we should honor.
+  HttpResponse api;
+  FetchResult apiResult = httpGet(String(API_BASE_URL) + "/api/display", addDisplayHeaders,
+                                  true, HTTP_TIMEOUT_MS, api);
 
-  HTTPClient http;
-  http.begin(client, String(API_BASE_URL) + "/api/display");
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setReuse(false);
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  http.addHeader("Access-Token", TRMNL_API_KEY);
-  http.addHeader("ID", WiFi.macAddress());
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Update-Source", updateSource);
-  http.addHeader("Battery-Voltage", String(batteryVoltage, 2));
-  int charging = (int)M5.Power.isCharging();  // 0 discharging, 1 charging, 2 unknown
-  if (charging == 0 || charging == 1) {
-    http.addHeader("Battery-Charging", charging == 1 ? "1" : "0");
-  }
-  http.addHeader("RSSI", String(WiFi.RSSI()));
-  http.addHeader("Model", DEVICE_MODEL);
-  http.addHeader("Width", String(DISPLAY_WIDTH));
-  http.addHeader("Height", String(DISPLAY_HEIGHT));
-  http.addHeader("Refresh-Rate", String(lastRefreshRate));
-  http.addHeader("Image-Cached", usedCachedImage ? "true" : "false");
-  http.addHeader("Wake-Time", String(prevWakeTime));
-  http.addHeader("WiFi-Band", "2.4");  // 2.4GHz-only radio; server appends " GHz"
-
-  // A single transient hiccup shouldn't cost a full sleep interval. Retry only on
-  // connection errors / 5xx.
-  int code = -1;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    code = http.GET();
-    if (code > 0 && code < 500) break;  // usable response (2xx/3xx/4xx)
-    Serial.printf("GET attempt %d failed, code %d\n", attempt + 1, code);
-    if (attempt < 2) delay(2000);
-  }
-
-  if (code == 404) {  // MAC / API key not registered
+  if (api.code == 404) {  // MAC / API key not registered
     Serial.println("404: device not registered");
     showError("Device not registered", "Check API key / pairing");
-    http.end();
     goToDeepSleep(900);
   }
 
-  // 429 is accepted because its body still carries a refresh_rate we should honor.
-  if (!((code >= 200 && code < 300) || code == 429)) {
-    Serial.printf("TRMNL GET failed, code %d\n", code);
+  if (apiResult != FETCH_OK) {
+    Serial.printf("TRMNL GET failed, code %d\n", api.code);
     showError("Server unreachable", "Retrying with backoff");
-    http.end();
     apiErrorSleep();
   }
 
-  String payload = http.getString();
-  http.end();
+  // A const char* input makes ArduinoJson copy every string, so the body can go right away.
   JsonDocument doc;
-  auto err = deserializeJson(doc, payload);
+  auto err = deserializeJson(doc, (const char*)api.body, api.len);
+  free(api.body);
   if (err) {
     Serial.printf("JSON parse error: %s\n", err.c_str());
     showError("Bad server response", "Could not parse data");
@@ -660,7 +705,13 @@ void setup() {
   }
 
   Serial.printf("Downloading image (timeout %lu ms)...\n", imageTimeout);
-  if (!downloadImage(String(imageUrl), imageTimeout)) {
+  String url(imageUrl);
+  HttpResponse image;
+  FetchResult imageResult = httpGet(url, url.startsWith(API_BASE_URL) ? addImageAuthHeaders : nullptr,
+                                    false, imageTimeout, image);
+  bool shown = (imageResult == FETCH_OK) && showImageBuffer(image.body, image.len);
+  free(image.body);
+  if (!shown) {
     showError("Image failed to load", "Will retry");
     apiErrorSleep();
   }
