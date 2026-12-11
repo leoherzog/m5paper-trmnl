@@ -595,6 +595,30 @@ FetchResult httpGet(const String& url, void (*addHeaders)(HTTPClient&), bool acc
   return result;
 }
 
+#define RESET_REASON_CASE(reason) \
+  case reason:                    \
+    return #reason;
+
+// Only the reasons every supported ESP-IDF version defines; a newer one is sent as its number.
+// (port of upstream resetReasonName, #719)
+String resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    RESET_REASON_CASE(ESP_RST_UNKNOWN)
+    RESET_REASON_CASE(ESP_RST_POWERON)
+    RESET_REASON_CASE(ESP_RST_EXT)
+    RESET_REASON_CASE(ESP_RST_SW)
+    RESET_REASON_CASE(ESP_RST_PANIC)
+    RESET_REASON_CASE(ESP_RST_INT_WDT)
+    RESET_REASON_CASE(ESP_RST_TASK_WDT)
+    RESET_REASON_CASE(ESP_RST_WDT)
+    RESET_REASON_CASE(ESP_RST_DEEPSLEEP)
+    RESET_REASON_CASE(ESP_RST_BROWNOUT)
+    RESET_REASON_CASE(ESP_RST_SDIO)
+    default:
+      return String((int)reason);
+  }
+}
+
 void addDisplayHeaders(HTTPClient& http) {
   http.addHeader("Access-Token", TRMNL_API_KEY);
   http.addHeader("ID", WiFi.macAddress());
@@ -612,6 +636,7 @@ void addDisplayHeaders(HTTPClient& http) {
   http.addHeader("Refresh-Rate", String(lastRefreshRate));
   http.addHeader("Image-Cached", usedCachedImage ? "true" : "false");
   http.addHeader("Wake-Time", String(prevWakeTime));
+  http.addHeader("Reset-Reason", resetReasonName(esp_reset_reason()));
   http.addHeader("WiFi-Band", "2.4");  // 2.4GHz-only radio; server appends " GHz"
 }
 
