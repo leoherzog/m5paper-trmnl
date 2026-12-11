@@ -22,9 +22,9 @@ const char* WIFI_PASS = "Orange&Blue";
 
 #define API_BASE_URL "https://trmnl.app"
 
-// Reuses M5PaperS3's server-side device model (same ED047TC1 panel);
-// lower_snake_case per firmware v1.8.10 (see /api/models).
-#define DEVICE_MODEL "paper_s3"
+// Upstream's M5PaperS3 firmware model (same ED047TC1 panel). The rendering model is set on
+// the device in TRMNL: m5_paper_s3 in /api/models.
+#define DEVICE_MODEL "m5_papers3"
 
 // ED047TC1: 540x960 native portrait -> 960x540 at rotation(1).
 #define DISPLAY_ROTATION 1
