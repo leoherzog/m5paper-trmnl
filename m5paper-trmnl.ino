@@ -367,8 +367,49 @@ uint8_t* allocImageBuffer(size_t len) {
   return b;
 }
 
+uint32_t readLe32(const uint8_t* p) {
+  return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+uint32_t readBe32(const uint8_t* p) {
+  return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+}
+
+// The signature and IHDR chunk. A good header with corrupt data still reaches the decoder.
+// (port of upstream parsePNGHeader, #552)
+bool pngHeaderValid(const uint8_t* buf, size_t len) {
+  static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  if (len < 33 || memcmp(buf, signature, 8) != 0 || memcmp(buf + 12, "IHDR", 4) != 0) {
+    return false;  // 8 signature + 25 IHDR
+  }
+  uint32_t width = readBe32(buf + 16);
+  uint32_t height = readBe32(buf + 20);
+  if (width == 0 || height == 0) return false;
+  Serial.printf("PNG %lux%lu, %u-bit\n", (unsigned long)width, (unsigned long)height, buf[24]);
+  return true;
+}
+
+// Upstream's parseBMPHeader accepts only the OG's 800x480 1-bit layout. M5GFX draws any BMP,
+// so this checks only that the header is whole. A negative height is a top-down BMP.
+bool bmpHeaderValid(const uint8_t* buf, size_t len) {
+  if (len < 54 || buf[0] != 'B' || buf[1] != 'M') return false;
+  uint32_t dataOffset = readLe32(buf + 10);
+  int32_t width = (int32_t)readLe32(buf + 18);
+  int32_t height = (int32_t)readLe32(buf + 22);
+  return dataOffset >= 54 && dataOffset < len && width > 0 && height != 0;
+}
+
 // BMP covers the 1bpp bottom-up rows TRMNL serves; M5GFX handles the row order itself.
+// The header is checked before the panel is touched, so a body that isn't an image (an
+// error page, a truncated transfer) leaves the current screen up.
 bool showImageBuffer(uint8_t* buf, size_t len) {
+  bool isPng = pngHeaderValid(buf, len);
+  bool isBmp = !isPng && bmpHeaderValid(buf, len);
+  if (!isPng && !isBmp) {
+    Serial.println("Not a PNG or BMP; keeping the current screen");
+    return false;
+  }
+
   M5.Display.setEpdMode(epd_mode_t::epd_quality);  // 16-level grayscale, best fidelity
   M5.Display.fillScreen(TFT_WHITE);
 
@@ -377,18 +418,10 @@ bool showImageBuffer(uint8_t* buf, size_t len) {
   // makes the fit box the full screen. NOT (cx,cy): that would start the fit box at screen
   // center and push the image off the lower-right. Pass scale_y = 1.0f explicitly (0.0f
   // would mean "inherit scale_x").
-  auto png = [&]() { return M5.Display.drawPng(buf, len, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f,
-                                               m5gfx::datum_t::middle_center); };
-  auto bmp = [&]() { return M5.Display.drawBmp(buf, len, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f,
-                                               m5gfx::datum_t::middle_center); };
-
-  bool isPng = len >= 4 && buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47;
-  bool isBmp = len >= 2 && buf[0] == 'B' && buf[1] == 'M';
-
-  bool ok;
-  if (isPng)      ok = png();
-  else if (isBmp) ok = bmp();
-  else            ok = png() || bmp();  // unknown magic: try both decoders
+  bool ok = isPng ? M5.Display.drawPng(buf, len, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f,
+                                       m5gfx::datum_t::middle_center)
+                 : M5.Display.drawBmp(buf, len, 0, 0, 0, 0, 0, 0, 1.0f, 1.0f,
+                                       m5gfx::datum_t::middle_center);
 
   if (ok) {
     M5.Display.display();
@@ -570,6 +603,9 @@ void setup() {
 
   M5.Display.setRotation(DISPLAY_ROTATION);
   M5.Display.setEpdMode(epd_mode_t::epd_quality);
+  // The IT8951 panel otherwise refreshes after every draw call. With this off only display()
+  // refreshes it, so an image that fails to decode never reaches the screen.
+  M5.Display.setAutoDisplay(false);
 
   setCpuFrequencyMhz(80);
   btStop();
